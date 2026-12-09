@@ -9,4 +9,5 @@ terraform.tfvars
 *.pem
 *.pub
 
+# Environment variables
 .env

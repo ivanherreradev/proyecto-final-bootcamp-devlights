@@ -1,3 +1,4 @@
+
 # Obtain the default VPC
 data "aws_vpc" "default" {
   default = true
@@ -16,6 +17,24 @@ resource "aws_security_group" "project_sg" {
     to_port     = 22
     protocol    = "tcp"
     cidr_blocks = [var.ssh_allowed_cidr]
+  }
+
+  # pgAdmin access
+  ingress {
+    description = "pgAdmin web access"
+    from_port   = 8080
+    to_port     = 8080
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  # Metabase access
+  ingress {
+    description = "Metabase web access"
+    from_port   = 4000
+    to_port     = 4000
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
   }
 
   # Allow outbound traffic

@@ -13,7 +13,7 @@ variable "instance_type" {
 variable "project_name" {
   description = "Project name used for resource tagging"
   type        = string
-  default     = "ecommerce-data-engineering"
+  default     = "proyecto-final-btcmp-devlights"
 }
 
 variable "ssh_allowed_cidr" {
