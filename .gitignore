@@ -1,0 +1,12 @@
+# Terraform
+**/.terraform/*
+*.terraform*
+*terraform.tfstate*
+*.tfplan
+terraform.tfvars
+
+# SSH private keys
+*.pem
+*.pub
+
+.env
