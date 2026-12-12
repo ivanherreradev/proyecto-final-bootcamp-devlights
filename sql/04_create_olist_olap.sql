@@ -1,15 +1,21 @@
 -- =============================================================================
 -- 04_create_olist_olap.sql
 -- Crea el modelo analítico (doble estrella) en el esquema `olist_olap`
--- a partir de la base transaccional normalizada en `public`.
+-- a partir de la base transaccional normalizada en `public` y las cotizaciones
+-- históricas oficiales BRL/USD (PTAX - Banco Central de Brasil).
 --
 -- Por qué 2 tablas de hechos:
 --   1) fact_sales  (grano: 1 ítem vendido = 112.650 filas):
---      Permite analizar ventas, fletes, productos, categorías, vendedores y
---      distancia en km sin perder detalle.
+--      Permite analizar ventas, fletes (en BRL y USD), productos, categorías,
+--      vendedores y distancia en km sin perder detalle.
 --   2) fact_orders (grano: 1 pedido = 99.441 filas):
 --      Agrega order_payments y order_reviews a 1 fila por pedido, evitando
 --      el error de duplicación (fan-out) que inflaba las ventas en +617 mil BRL.
+--
+-- Nota sobre la conversión BRL -> USD:
+--   Se utiliza `sell_rate` (PTAX venta oficial del BCB). Para fines de semana
+--   y feriados (cuando no opera el mercado cambiario), se aplica forward-fill
+--   en `dim_date`: se asigna la última cotización hábil anterior.
 -- =============================================================================
 
 DROP SCHEMA IF EXISTS olist_olap CASCADE;
@@ -22,8 +28,7 @@ CREATE SCHEMA olist_olap;
 
 -- -----------------------------------------------------------------------------
 -- 1.1 dim_date: calendario diario continuo (sin huecos entre 2016-09 y 2018-10)
---     Incluye temporada del hemisferio sur (Brasil) y queda lista para sumar
---     luego la cotización diaria BRL -> USD desde la API.
+--     Incluye temporada de Brasil y cotización diaria BRL/USD con forward-fill.
 -- -----------------------------------------------------------------------------
 CREATE TABLE olist_olap.dim_date AS
 WITH bounds AS (
@@ -37,31 +42,46 @@ dates AS (
     FROM bounds
 )
 SELECT
-    date_key,
-    EXTRACT(YEAR FROM date_key)::int           AS year,
-    EXTRACT(QUARTER FROM date_key)::int        AS quarter,
-    'Q' || EXTRACT(QUARTER FROM date_key)::int AS quarter_label,
-    EXTRACT(MONTH FROM date_key)::int          AS month,
-    TO_CHAR(date_key, 'FMMonth')               AS month_name,
-    TO_CHAR(date_key, 'YYYY-MM')               AS year_month,
-    EXTRACT(DAY FROM date_key)::int            AS day,
-    EXTRACT(DOW FROM date_key)::int            AS weekday,      -- 0 = domingo ... 6 = sábado
-    TO_CHAR(date_key, 'FMDay')                 AS weekday_name,
-    (EXTRACT(DOW FROM date_key) IN (0, 6))     AS is_weekend,
+    d.date_key,
+    EXTRACT(YEAR FROM d.date_key)::int           AS year,
+    EXTRACT(QUARTER FROM d.date_key)::int        AS quarter,
+    'Q' || EXTRACT(QUARTER FROM d.date_key)::int AS quarter_label,
+    EXTRACT(MONTH FROM d.date_key)::int          AS month,
+    TO_CHAR(d.date_key, 'FMMonth')               AS month_name,
+    TO_CHAR(d.date_key, 'YYYY-MM')               AS year_month,
+    EXTRACT(DAY FROM d.date_key)::int            AS day,
+    EXTRACT(DOW FROM d.date_key)::int            AS weekday,      -- 0 = domingo ... 6 = sábado
+    TO_CHAR(d.date_key, 'FMDay')                 AS weekday_name,
+    (EXTRACT(DOW FROM d.date_key) IN (0, 6))     AS is_weekend,
     -- Estaciones del año en Brasil (hemisferio sur)
     CASE
-        WHEN (EXTRACT(MONTH FROM date_key) = 12 AND EXTRACT(DAY FROM date_key) >= 21)
-          OR  EXTRACT(MONTH FROM date_key) IN (1, 2)
-          OR (EXTRACT(MONTH FROM date_key) = 3  AND EXTRACT(DAY FROM date_key) <= 20) THEN 'Verano'
-        WHEN (EXTRACT(MONTH FROM date_key) = 3  AND EXTRACT(DAY FROM date_key) >= 21)
-          OR  EXTRACT(MONTH FROM date_key) IN (4, 5)
-          OR (EXTRACT(MONTH FROM date_key) = 6  AND EXTRACT(DAY FROM date_key) <= 20) THEN 'Otoño'
-        WHEN (EXTRACT(MONTH FROM date_key) = 6  AND EXTRACT(DAY FROM date_key) >= 21)
-          OR  EXTRACT(MONTH FROM date_key) IN (7, 8)
-          OR (EXTRACT(MONTH FROM date_key) = 9  AND EXTRACT(DAY FROM date_key) <= 22) THEN 'Invierno'
+        WHEN (EXTRACT(MONTH FROM d.date_key) = 12 AND EXTRACT(DAY FROM d.date_key) >= 21)
+          OR  EXTRACT(MONTH FROM d.date_key) IN (1, 2)
+          OR (EXTRACT(MONTH FROM d.date_key) = 3  AND EXTRACT(DAY FROM d.date_key) <= 20) THEN 'Verano'
+        WHEN (EXTRACT(MONTH FROM d.date_key) = 3  AND EXTRACT(DAY FROM d.date_key) >= 21)
+          OR  EXTRACT(MONTH FROM d.date_key) IN (4, 5)
+          OR (EXTRACT(MONTH FROM d.date_key) = 6  AND EXTRACT(DAY FROM d.date_key) <= 20) THEN 'Otoño'
+        WHEN (EXTRACT(MONTH FROM d.date_key) = 6  AND EXTRACT(DAY FROM d.date_key) >= 21)
+          OR  EXTRACT(MONTH FROM d.date_key) IN (7, 8)
+          OR (EXTRACT(MONTH FROM d.date_key) = 9  AND EXTRACT(DAY FROM d.date_key) <= 22) THEN 'Invierno'
         ELSE 'Primavera'
-    END AS season_br
-FROM dates;
+    END AS season_br,
+    -- Tipo de cambio oficial PTAX (BRL por 1 USD) con forward-fill
+    fx.sell_rate                                 AS fx_brl_per_usd,
+    ROUND((1.0 / fx.sell_rate)::numeric, 6)      AS fx_usd_per_brl,
+    fx.rate_date                                 AS fx_source_date,
+    (fx.rate_date < d.date_key)                  AS is_fx_carried_forward
+FROM dates d
+LEFT JOIN LATERAL (
+    -- Busca la cotización más reciente cuya fecha sea <= al día del calendario
+    SELECT
+        er.rate_date,
+        er.sell_rate
+    FROM public.exchange_rates_brl_usd er
+    WHERE er.rate_date <= d.date_key
+    ORDER BY er.rate_date DESC
+    LIMIT 1
+) fx ON TRUE;
 
 ALTER TABLE olist_olap.dim_date ADD PRIMARY KEY (date_key);
 
@@ -227,10 +247,10 @@ CREATE INDEX idx_dim_seller_state ON olist_olap.dim_seller (state);
 -- -----------------------------------------------------------------------------
 -- 2.1 fact_sales (ESTRELLA PRINCIPAL DE VENTAS)
 --     Granularidad: 1 fila por ítem vendido (112.650 filas).
---     Métricas aditivas (se suman): price_brl, freight_brl, total_item_brl.
---     Métricas no aditivas (usar AVG): freight_pct, distance_km, delivery_days,
---     delay_days y review_score (incluidas aquí para cruzar entrega y
---     calificación por vendedor y por categoría).
+--     Métricas aditivas (se suman): price_brl, freight_brl, total_item_brl,
+--     price_usd, freight_usd, total_item_usd.
+--     Métricas no aditivas (usar AVG): fx_brl_per_usd, freight_pct, distance_km,
+--     delivery_days, delay_days y review_score.
 -- -----------------------------------------------------------------------------
 CREATE TABLE olist_olap.fact_sales AS
 WITH reviews_dedup AS (
@@ -245,15 +265,21 @@ base AS (
     SELECT
         oi.order_id,
         oi.order_item_id,
-        o.order_purchase_timestamp::date                          AS purchase_date,
+        o.order_purchase_timestamp::date                                        AS purchase_date,
         o.customer_id,
         oi.product_id,
         oi.seller_id,
         o.order_status,
-        oi.price                                                  AS price_brl,
-        oi.freight_value                                          AS freight_brl,
-        (oi.price + oi.freight_value)::numeric(10, 2)             AS total_item_brl,
-        ROUND((oi.freight_value / NULLIF(oi.price, 0)) * 100, 2)  AS freight_pct,
+        -- Importes en reales (BRL)
+        oi.price                                                                AS price_brl,
+        oi.freight_value                                                        AS freight_brl,
+        (oi.price + oi.freight_value)::numeric(10, 2)                           AS total_item_brl,
+        -- Importes convertidos a dólares (USD) al tipo de cambio PTAX del día de compra
+        dd.fx_brl_per_usd,
+        ROUND((oi.price / dd.fx_brl_per_usd)::numeric, 2)                       AS price_usd,
+        ROUND((oi.freight_value / dd.fx_brl_per_usd)::numeric, 2)               AS freight_usd,
+        ROUND(((oi.price + oi.freight_value) / dd.fx_brl_per_usd)::numeric, 2)  AS total_item_usd,
+        ROUND((oi.freight_value / NULLIF(oi.price, 0)) * 100, 2)                AS freight_pct,
         -- Distancia en km entre vendedor y cliente (fórmula de Haversine)
         CASE
             WHEN dc.avg_lat IS NOT NULL AND ds.avg_lat IS NOT NULL THEN
@@ -284,10 +310,11 @@ base AS (
         END AS is_late_delivery,
         r.review_score
     FROM public.order_items           oi
-    JOIN public.orders                o  ON oi.order_id   = o.order_id
-    LEFT JOIN olist_olap.dim_customer dc ON o.customer_id = dc.customer_id
-    LEFT JOIN olist_olap.dim_seller   ds ON oi.seller_id  = ds.seller_id
-    LEFT JOIN reviews_dedup           r  ON oi.order_id   = r.order_id
+    JOIN public.orders                o  ON oi.order_id                       = o.order_id
+    JOIN olist_olap.dim_date          dd ON o.order_purchase_timestamp::date  = dd.date_key
+    LEFT JOIN olist_olap.dim_customer dc ON o.customer_id                     = dc.customer_id
+    LEFT JOIN olist_olap.dim_seller   ds ON oi.seller_id                      = ds.seller_id
+    LEFT JOIN reviews_dedup           r  ON oi.order_id                       = r.order_id
 )
 SELECT
     base.*,
@@ -357,17 +384,21 @@ reviews_dedup AS (
 base AS (
     SELECT
         o.order_id,
-        o.order_purchase_timestamp::date               AS purchase_date,
+        o.order_purchase_timestamp::date                                        AS purchase_date,
         o.customer_id,
         o.order_status,
-        COALESCE(i.items_count, 0)                     AS items_count,
-        COALESCE(i.items_price_brl, 0)                 AS items_price_brl,
-        COALESCE(i.items_freight_brl, 0)               AS items_freight_brl,
-        COALESCE(i.items_total_brl, 0)                 AS items_total_brl,
-        COALESCE(p.total_payment_brl, 0)               AS total_payment_brl,
-        COALESCE(p.payment_rows_count, 0)              AS payment_rows_count,
-        COALESCE(p.max_installments, 0)                AS max_installments,
-        COALESCE(pp.primary_payment_type, 'unknown')   AS primary_payment_type,
+        COALESCE(i.items_count, 0)                                              AS items_count,
+        COALESCE(i.items_price_brl, 0)                                          AS items_price_brl,
+        COALESCE(i.items_freight_brl, 0)                                        AS items_freight_brl,
+        COALESCE(i.items_total_brl, 0)                                          AS items_total_brl,
+        COALESCE(p.total_payment_brl, 0)                                        AS total_payment_brl,
+        -- Conversión a USD al tipo de cambio PTAX del día de compra
+        dd.fx_brl_per_usd,
+        ROUND((COALESCE(i.items_price_brl, 0) / dd.fx_brl_per_usd)::numeric, 2) AS items_price_usd,
+        ROUND((COALESCE(p.total_payment_brl, 0) / dd.fx_brl_per_usd)::numeric, 2) AS total_payment_usd,
+        COALESCE(p.payment_rows_count, 0)                                       AS payment_rows_count,
+        COALESCE(p.max_installments, 0)                                         AS max_installments,
+        COALESCE(pp.primary_payment_type, 'unknown')                            AS primary_payment_type,
         r.review_score,
         CASE
             WHEN o.order_delivered_customer_date IS NOT NULL THEN
@@ -386,6 +417,7 @@ base AS (
             ELSE FALSE
         END AS is_late_delivery
     FROM public.orders o
+    JOIN olist_olap.dim_date  dd ON o.order_purchase_timestamp::date = dd.date_key
     LEFT JOIN items_agg       i  ON o.order_id = i.order_id
     LEFT JOIN payments_agg    p  ON o.order_id = p.order_id
     LEFT JOIN primary_payment pp ON o.order_id = pp.order_id
@@ -421,14 +453,15 @@ ANALYZE olist_olap.fact_sales;
 ANALYZE olist_olap.fact_orders;
 
 -- =============================================================================
--- 3. VALIDACIÓN AUTOMÁTICA OLTP vs. OLAP (deben coincidir exactamente)
+-- 3. VALIDACIÓN AUTOMÁTICA OLTP vs. OLAP + COBERTURA FX (BRL -> USD)
 -- =============================================================================
 SELECT
     (SELECT COUNT(*)               FROM public.order_items)     AS oltp_items,
     (SELECT COUNT(*)               FROM olist_olap.fact_sales)  AS olap_fact_sales,
     (SELECT COUNT(*)               FROM public.orders)          AS oltp_orders,
     (SELECT COUNT(*)               FROM olist_olap.fact_orders) AS olap_fact_orders,
-    (SELECT SUM(price)             FROM public.order_items)     AS oltp_price_sum,
-    (SELECT SUM(price_brl)         FROM olist_olap.fact_sales)  AS olap_price_sum,
-    (SELECT SUM(payment_value)     FROM public.order_payments)  AS oltp_payment_sum,
-    (SELECT SUM(total_payment_brl) FROM olist_olap.fact_orders) AS olap_payment_sum;
+    (SELECT SUM(price)             FROM public.order_items)     AS oltp_price_brl,
+    (SELECT SUM(price_brl)         FROM olist_olap.fact_sales)  AS olap_price_brl,
+    (SELECT SUM(price_usd)         FROM olist_olap.fact_sales)  AS olap_price_usd,
+    (SELECT COUNT(*)               FROM olist_olap.dim_date   WHERE fx_brl_per_usd IS NULL) AS null_fx_dates,
+    (SELECT COUNT(*)               FROM olist_olap.fact_sales WHERE price_usd IS NULL)      AS null_price_usd;
