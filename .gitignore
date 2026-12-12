@@ -11,3 +11,6 @@ terraform.tfvars
 
 # Environment variables
 .env
+
+# Raw dataset (stored in S3, not versioned in Git)
+raw_dataset/

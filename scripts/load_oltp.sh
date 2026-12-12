@@ -18,6 +18,13 @@ set -a
 source <(tr -d '\r' < .env)
 set +a
 
+echo "0/4 Descargando dataset desde S3..."
+if [ -z "${S3_BUCKET:-}" ]; then
+    echo "ERROR: S3_BUCKET no está definido en .env"
+    exit 1
+fi
+aws s3 sync "s3://${S3_BUCKET}/raw_dataset" ./raw_dataset
+
 echo "1/4 Copiando raw_dataset y scripts SQL al contenedor $CONTAINER_NAME..."
 docker exec "$CONTAINER_NAME" rm -rf /tmp/olist_data /tmp/olist_sql
 docker cp ./raw_dataset "$CONTAINER_NAME:/tmp/olist_data"
